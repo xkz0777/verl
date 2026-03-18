@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import asyncio
+import contextlib
 import logging
 import os
 
@@ -39,16 +40,30 @@ async def run_unvicorn(app: FastAPI, server_args, server_address, max_retries=5)
     server_port, server_task = None, None
 
     for i in range(max_retries):
+        sock = None
         try:
             server_port, sock = get_free_port(server_address)
             app.server_args = server_args
             config = uvicorn.Config(app, host=server_address, port=server_port, log_level="warning")
             server = uvicorn.Server(config)
-            server.should_exit = True
-            await server.serve()
-            server_task = asyncio.create_task(server.main_loop())
+            server_task = asyncio.create_task(server.serve(sockets=[sock]))
+
+            while not server.started:
+                await asyncio.sleep(0.1)
+                if server_task.done():
+                    exc = server_task.exception()
+                    raise RuntimeError(f"HTTP server terminated during startup: {exc}") from exc
             break
-        except (OSError, SystemExit) as e:
+        except (OSError, SystemExit, RuntimeError) as e:
+            if server_task is not None and not server_task.done():
+                server_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await server_task
+            elif server_task is not None and server_task.done():
+                with contextlib.suppress(Exception):
+                    server_task.result()
+            if sock is not None:
+                sock.close()
             logger.error(f"Failed to start HTTP server on port {server_port} at try {i}, error: {e}")
     else:
         logger.error(f"Failed to start HTTP server after {max_retries} retries, exiting...")

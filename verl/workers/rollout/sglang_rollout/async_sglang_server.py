@@ -19,6 +19,7 @@ import logging
 import os
 from typing import Any, Optional
 
+import aiohttp
 import ray
 import sglang
 import sglang.srt.entrypoints.engine
@@ -109,7 +110,8 @@ class SGLangHttpServer:
             self.config.load_format = "auto"
 
         # used for http server
-        self._server_address = ray.util.get_node_ip_address().strip("[]")
+        self._node_address = ray.util.get_node_ip_address().strip("[]")
+        self._server_address = "127.0.0.1" if self.nnodes == 1 else self._node_address
         self._server_port = None
 
         # used for controlling sglang server profiler
@@ -125,8 +127,8 @@ class SGLangHttpServer:
 
         # used for NCCL process group
         if self.node_rank == 0:
-            self._master_address = self._server_address
-            self._master_port, self._master_sock = get_free_port(self._server_address)
+            self._master_address = self._node_address
+            self._master_port, self._master_sock = get_free_port(self._master_address)
             logger.info(
                 f"SGLangHttpServer, replica_rank: {self.replica_rank}, "
                 f"master address: {self._master_address}, port: {self._master_port}"
@@ -143,6 +145,81 @@ class SGLangHttpServer:
         """Get http server address and port."""
         assert self._server_port is not None, "http server is not launched, port is None"
         return self._server_address, self._server_port
+
+    async def _warm_up_http_server(
+        self,
+        server_args: ServerArgs,
+        timeout: float,
+        max_wait_time: float,
+    ) -> None:
+        assert self._server_port is not None, "http server is not launched, port is None"
+        if is_valid_ipv6_address(self._server_address):
+            base_url = f"http://[{self._server_address}]:{self._server_port}"
+        else:
+            base_url = f"http://{self._server_address}:{self._server_port}"
+        logger.warning(f"SGLang warmup using base_url={base_url}, node_address={self._node_address}")
+        headers = {"Content-Type": "application/json; charset=utf-8"}
+        if server_args.api_key:
+            headers["Authorization"] = f"Bearer {server_args.api_key}"
+
+        loop = asyncio.get_running_loop()
+        start_time = loop.time()
+        model_info = None
+
+        timeout_cfg = aiohttp.ClientTimeout(total=timeout)
+        async with aiohttp.ClientSession(timeout=timeout_cfg, headers=headers) as session:
+            while loop.time() - start_time < max_wait_time:
+                try:
+                    async with session.get(f"{base_url}/get_model_info") as response:
+                        if response.status == 200:
+                            model_info = await response.json(content_type=None)
+                            break
+                except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+                    logger.debug(f"Model info check failed for {base_url}: {e}")
+
+                await asyncio.sleep(1)
+
+            if model_info is None:
+                raise TimeoutError(f"Server in {base_url} failed to return model info within timeout period")
+
+            request_name = "generate" if model_info["is_generation"] else "encode"
+            max_new_tokens = 8 if model_info["is_generation"] else 1
+            json_data = {
+                "sampling_params": {
+                    "temperature": 0,
+                    "max_new_tokens": max_new_tokens,
+                },
+            }
+            if server_args.skip_tokenizer_init:
+                json_data["input_ids"] = [[10, 11, 12] for _ in range(server_args.dp_size)]
+                if server_args.dp_size == 1:
+                    json_data["input_ids"] = json_data["input_ids"][0]
+            else:
+                json_data["text"] = ["The capital city of France is"] * server_args.dp_size
+                if server_args.dp_size == 1:
+                    json_data["text"] = json_data["text"][0]
+
+            warmup_timeout = max(timeout, 600.0 if model_info["is_generation"] else 60.0)
+            async with session.post(
+                f"{base_url}/{request_name}",
+                json=json_data,
+                timeout=aiohttp.ClientTimeout(total=warmup_timeout),
+            ) as response:
+                if response.status != 200:
+                    body = await response.text()
+                    raise RuntimeError(f"Warmup request to {request_name} failed with status {response.status}: {body}")
+
+            while loop.time() - start_time < max_wait_time:
+                try:
+                    async with session.get(f"{base_url}/flush_cache") as response:
+                        if response.status == 200:
+                            return
+                except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+                    logger.debug(f"Cache flush check failed for {base_url}: {e}")
+
+                await asyncio.sleep(2)
+
+        raise TimeoutError(f"Server cache flush failed within timeout period for {base_url}")
 
     async def launch_server(self, master_address: str = None, master_port: int = None):
         if self.node_rank != 0:
@@ -279,6 +356,13 @@ class SGLangHttpServer:
             add_prometheus_middleware(app)
 
         self._server_port, self._server_task = await run_unvicorn(app, server_args, self._server_address)
+        server_args.host = self._server_address
+        server_args.port = self._server_port
+        await self._warm_up_http_server(
+            server_args=server_args,
+            timeout=self.config.server.timeout,
+            max_wait_time=self.config.server.max_start_wait_time,
+        )
         self.tokenizer_manager.server_status = ServerStatus.Up
 
     async def wake_up(self):
